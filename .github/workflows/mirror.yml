@@ -1,0 +1,404 @@
+name: Mirror (over 500 MB only)
+
+# Temporary large-file mirror: download on the GitHub runner and upload
+# straight to Google Drive. The VM is bypassed entirely.
+# Triggered by the WZML-X bot with a URL + drive folder id, or manually.
+# Job ends as soon as the Drive upload finishes.
+# NEVER uses actions/upload-artifact (free account storage is only 500 MB).
+#
+# Live progress: when the bot triggers the run it passes status_chat_id +
+# status_message_id (the live status message in the requester's PM) and the
+# runner edits that message via the Bot API (BOT_TOKEN secret), throttled
+# ~5s, with % / speed / ETA — same style as the bot's local downloads.
+# If the status inputs are absent (manual run), progress edits are skipped.
+#
+# Drive result: the runner prints DRIVE_FILE_ID in the log, edits the
+# status message with the final Drive link, and records the result in
+# .github/mirror-results/last.json (via GITHUB_TOKEN) so the bot can
+# resolve the uploaded file deterministically. The bot falls back to a
+# Drive folder search by file name if that record is unavailable.
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Direct download URL (file must be over 500 MB)"
+        required: true
+        type: string
+      file_name:
+        description: "Expected file name (for download progress)"
+        required: false
+        type: string
+      file_size:
+        description: "Expected file size in bytes (for download progress)"
+        required: false
+        type: string
+      drive_folder_id:
+        description: "Google Drive folder id to upload into"
+        required: false
+        default: "1EU3Lqlfcd6tolg_8OF6L6uxu_gkv2YIb"
+        type: string
+      status_chat_id:
+        description: "Telegram chat id of the live status message to edit"
+        required: false
+        type: string
+      status_message_id:
+        description: "Message id of the live status message to edit"
+        required: false
+        type: string
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    permissions:
+      contents: write
+    steps:
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2
+          python3 -m pip install --quiet google-api-python-client google-auth google-auth-httplib2 httplib2
+
+      - name: Write progress helper
+        run: |
+          cat > progress_helper.py <<'PYEOF'
+          """Live Telegram status progress for the GitHub leech workflow.
+          Edits a status message via the Bot API (editMessageText), throttled
+          to ~5s. Safe no-op when token/chat/message is missing (manual runs).
+          Also usable as a CLI watcher: polls a directory for a growing file
+          and reports download progress (used while aria2 runs)."""
+          import html
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          EDIT_INTERVAL = 5.0
+
+
+          def fmt_bytes(n):
+              n = float(n)
+              for unit in ("B", "KB", "MB", "GB", "TB"):
+                  if n < 1024 or unit == "TB":
+                      return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+                  n /= 1024.0
+
+
+          def fmt_eta(sec):
+              if sec is None or sec < 0 or sec == float("inf"):
+                  return "—"
+              sec = int(sec)
+              if sec < 60:
+                  return f"{sec}s"
+              m, s = divmod(sec, 60)
+              if m < 60:
+                  return f"{m}m {s:02d}s"
+              h, m = divmod(m, 60)
+              return f"{h}h {m:02d}m"
+
+
+          def bar(pct, width=12):
+              filled = int(round(pct / 100 * width))
+              return "█" * filled + "░" * (width - filled)
+
+
+          class StatusEditor:
+              def __init__(self, token=None, chat_id=None, message_id=None,
+                           min_interval=EDIT_INTERVAL):
+                  self.token = token or os.environ.get("BOT_TOKEN") or ""
+                  self.chat_id = chat_id or os.environ.get("STATUS_CHAT_ID") or ""
+                  self.message_id = message_id or os.environ.get("STATUS_MESSAGE_ID") or ""
+                  self.min_interval = min_interval
+                  self._last = 0.0
+                  self.enabled = bool(self.token and self.chat_id and self.message_id)
+
+              def edit(self, text, force=False):
+                  if not self.enabled:
+                      return False
+                  now = time.time()
+                  if not force and now - self._last < self.min_interval:
+                      return False
+                  self._last = now
+                  url = f"https://api.telegram.org/bot{self.token}/editMessageText"
+                  body = json.dumps({
+                      "chat_id": int(self.chat_id),
+                      "message_id": int(self.message_id),
+                      "text": text,
+                      "parse_mode": "HTML",
+                      "disable_web_page_preview": True,
+                  }).encode()
+                  req = urllib.request.Request(url, data=body,
+                                               headers={"Content-Type": "application/json"})
+                  try:
+                      with urllib.request.urlopen(req, timeout=20) as resp:
+                          json.load(resp)
+                      return True
+                  except urllib.error.HTTPError as e:
+                      try:
+                          detail = e.read().decode(errors="replace")
+                      except Exception:
+                          detail = ""
+                      if "message is not modified" not in detail:
+                          print(f"status edit failed ({e.code}): {detail[:200]}", flush=True)
+                      return False
+                  except Exception as e:
+                      print(f"status edit failed: {e}", flush=True)
+                      return False
+
+
+          class Progress:
+              def __init__(self, editor, kind, fname, total=None):
+                  self.editor = editor
+                  self.kind = kind  # "dl" or "up"
+                  self.fname = fname
+                  self.total = total
+                  self.t0 = time.time()
+                  self.start_bytes = 0
+
+              def line(self, current):
+                  elapsed = max(time.time() - self.t0, 0.001)
+                  speed = max((current - self.start_bytes) / elapsed, 0)
+                  name = html.escape(self.fname)
+                  arrow = "⬇️" if self.kind == "dl" else "⬆️"
+                  verb = "Downloading" if self.kind == "dl" else "Uploading"
+                  if self.total:
+                      pct = min(current / self.total * 100, 100)
+                      eta = (self.total - current) / speed if speed > 0 else None
+                      return (f"{arrow} {verb} <code>{name}</code> — {pct:.0f}% • "
+                              f"{fmt_bytes(speed)}/s • ETA {fmt_eta(eta)}\n"
+                              f"<code>[{bar(pct)}]</code>")
+                  return (f"{arrow} {verb} <code>{name}</code> — {fmt_bytes(current)} • "
+                          f"{fmt_bytes(speed)}/s")
+
+              def update(self, current, force=False):
+                  self.editor.edit(self.line(current), force=force)
+
+
+          def _largest_file(directory):
+              best = None
+              best_size = -1
+              try:
+                  names = os.listdir(directory)
+              except Exception:
+                  return None, -1
+              for name in names:
+                  if name.endswith(".aria2"):
+                      continue
+                  path = os.path.join(directory, name)
+                  if not os.path.isfile(path):
+                      continue
+                  size = os.path.getsize(path)
+                  if size > best_size:
+                      best_size = size
+                      best = name
+              return best, best_size
+
+
+          def watch(directory, total, fname, kind="dl"):
+              """CLI mode: poll a growing file and report progress until killed."""
+              editor = StatusEditor()
+              if not editor.enabled:
+                  print("progress watch: no status target, exiting", flush=True)
+                  return
+              prog = Progress(editor, kind, fname or "file", total or None)
+              while True:
+                  _name, size = _largest_file(directory)
+                  if size >= 0:
+                      prog.update(size)
+                      if total and size >= total:
+                          prog.update(size, force=True)
+                          return
+                  time.sleep(5)
+
+
+          if __name__ == "__main__":
+              import argparse
+              ap = argparse.ArgumentParser()
+              ap.add_argument("--watch", required=True)
+              ap.add_argument("--total", type=int, default=0)
+              ap.add_argument("--name", default="file")
+              ap.add_argument("--kind", default="dl")
+              args = ap.parse_args()
+              watch(args.watch, args.total or None, args.name, args.kind)
+          PYEOF
+          python3 -c "import progress_helper; print('progress helper OK')"
+
+      - name: Download with aria2
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          STATUS_CHAT_ID: ${{ inputs.status_chat_id }}
+          STATUS_MESSAGE_ID: ${{ inputs.status_message_id }}
+          FILE_SIZE: ${{ inputs.file_size }}
+          FILE_NAME: ${{ inputs.file_name }}
+          DL_URL: ${{ inputs.url }}
+        run: |
+          set -e
+          mkdir -p dl
+          cd dl
+          # Live progress: a background watcher polls the growing file and
+          # edits the Telegram status message every ~5s. Killed after the
+          # download loop; the proven aria2 command itself is unchanged.
+          TOTAL="${FILE_SIZE:-0}"
+          NAME="${FILE_NAME:-file}"
+          python3 ../progress_helper.py --watch . --total "$TOTAL" --name "$NAME" &
+          PROGRESS_PID=$!
+          START=$(date +%s)
+          OK=0
+          for attempt in 1 2 3; do
+            echo "Download attempt $attempt"
+            if aria2c -x16 -s16 -k1M --max-connection-per-server=16 --async-dns=false --console-log-level=warn --summary-interval=30 "$DL_URL"; then
+              OK=1
+              break
+            fi
+            echo "Attempt $attempt failed, retrying in 10s..."
+            sleep 10
+          done
+          kill $PROGRESS_PID 2>/dev/null || true
+          wait $PROGRESS_PID 2>/dev/null || true
+          if [ "$OK" != "1" ]; then echo "Download failed after 3 attempts"; exit 1; fi
+          END=$(date +%s)
+          echo "DOWNLOAD_SECONDS=$((END - START))"
+          echo "DOWNLOAD_SECONDS=$((END - START))" >> "$GITHUB_ENV"
+          FILE=$(ls -S | head -1)
+          echo "FILE=$FILE" >> "$GITHUB_ENV"
+          echo "SIZE_BYTES=$(stat -c%s "$FILE")" >> "$GITHUB_ENV"
+          ls -lh
+
+      - name: Upload to Google Drive
+        env:
+          DRIVE_TOKEN_PICKLE: ${{ secrets.DRIVE_TOKEN_PICKLE }}
+          DRIVE_FOLDER_ID: ${{ inputs.drive_folder_id }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          STATUS_CHAT_ID: ${{ inputs.status_chat_id }}
+          STATUS_MESSAGE_ID: ${{ inputs.status_message_id }}
+        run: |
+          python3 - <<'PYEOF'
+          import base64
+          import html
+          import os
+          import pickle
+          import sys
+          import time
+          sys.path.insert(0, os.getcwd())
+          from progress_helper import StatusEditor, Progress
+          from google.auth.transport.requests import Request
+          from google.oauth2.credentials import Credentials
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaFileUpload
+
+          fname = os.environ["FILE"]
+          path = os.path.join("dl", fname)
+          size = os.path.getsize(path)
+          if size <= 0:
+              raise SystemExit("Downloaded file is empty, refusing to upload")
+          folder = os.environ["DRIVE_FOLDER_ID"]
+          print(f"Uploading {fname} ({size} bytes) to Drive folder {folder}", flush=True)
+
+          # Restore the OAuth credentials from the repo secret. The stored
+          # access token is expired; refresh it with the refresh token.
+          raw = base64.b64decode(os.environ["DRIVE_TOKEN_PICKLE"])
+          with open("token.pickle", "wb") as f:
+              f.write(raw)
+          with open("token.pickle", "rb") as f:
+              creds = pickle.load(f)
+          if not isinstance(creds, Credentials):
+              raise SystemExit(f"Unexpected credential type: {type(creds)}")
+          if not creds.valid:
+              print("Access token expired, refreshing...", flush=True)
+              creds.refresh(Request())
+              print("Token refreshed OK", flush=True)
+          service = build("drive", "v3", credentials=creds, cache_discovery=False)
+
+          media = MediaFileUpload(path, resumable=True, chunksize=8 * 1024 * 1024)
+          body = {"name": fname, "parents": [folder]}
+          req = service.files().create(body=body, media_body=media,
+                                       fields="id,name,size,webViewLink",
+                                       supportsAllDrives=True)
+          editor = StatusEditor()
+          prog = Progress(editor, "up", fname, size)
+          resp = None
+          t0 = time.time()
+          while resp is None:
+              status, resp = req.next_chunk()
+              if status:
+                  prog.update(int(status.resumable_progress))
+          prog.update(size, force=True)
+          file_id = resp["id"]
+          link = resp.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view"
+          print(f"DRIVE_FILE_ID={file_id}", flush=True)
+          print(f"DRIVE_FILE_LINK={link}", flush=True)
+          print(f"UPLOAD_SECONDS={time.time() - t0:.0f}", flush=True)
+          # Same as the bot's Drive "Create link": anyone with the link
+          # can read. (Muse Leech is a regular folder, not a Team Drive.)
+          service.permissions().create(
+              fileId=file_id,
+              body={"type": "anyone", "role": "reader"},
+              supportsAllDrives=True).execute()
+          print("Permission set: anyone with link can read", flush=True)
+          safe_name = html.escape(fname)
+          editor.edit(f"✅ <b>Google Drive par upload ho gaya!</b>\n📁 <code>{safe_name}</code>\n🔗 <a href=\"{link}\">Drive Link</a>", force=True)
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"DRIVE_FILE_ID={file_id}\n")
+              f.write(f"DRIVE_FILE_LINK={link}\n")
+          PYEOF
+          ls -lh dl
+
+      - name: Record result in repo
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PYEOF'
+          import base64
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+
+          token = os.environ["GITHUB_TOKEN"]
+          repo = "adelaide023/fictional-octo-goggles"
+          path = ".github/mirror-results/last.json"
+          data = {
+              "run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "file_id": os.environ["DRIVE_FILE_ID"],
+              "file_name": os.environ["FILE"],
+              "link": os.environ["DRIVE_FILE_LINK"],
+              "size": int(os.environ["SIZE_BYTES"]),
+          }
+          content = base64.b64encode(json.dumps(data, indent=2).encode()).decode()
+
+          def req(method, url, body=None):
+              r = urllib.request.Request(
+                  url,
+                  data=json.dumps(body).encode() if body is not None else None,
+                  method=method,
+                  headers={"Authorization": f"Bearer {token}",
+                           "Accept": "application/vnd.github+json",
+                           "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(r, timeout=30) as resp:
+                      return json.load(resp)
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      return None
+                  raise
+
+          url = f"https://api.github.com/repos/{repo}/contents/{path}"
+          existing = req("GET", url)
+          body = {"message": f"mirror result run {data['run_id']}",
+                  "content": content}
+          if existing:
+              body["sha"] = existing["sha"]
+          resp = req("PUT", url, body)
+          print("result file written:", resp.get("content", {}).get("path"))
+          PYEOF
+
+      - name: Done
+        run: echo "Download + Drive upload finished. Job ends now, nothing left running."
